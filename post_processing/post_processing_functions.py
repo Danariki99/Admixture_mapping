@@ -13,6 +13,67 @@ import requests
 from collections import defaultdict
 from snputils.visualization.manhattan_plot import manhattan_plot as su_manhattan
 
+# Phenotypes excluded from the paper (HC1036 = TTE_asthma; 108 phenotypes analysed)
+EXCLUDED_PHENOS = {'HC1036'}
+
+# Per-combination Bonferroni threshold across the 20,726 genome-wide windows
+N_WINDOWS = 20726
+BONFERRONI_P = 0.05 / N_WINDOWS
+MIN_CONTIGUOUS = 5
+
+
+def by_fp1_select(p, alpha=0.20):
+    """BY-declared windows (Methods).
+
+    Windows with a BY-adjusted p <= alpha are ranked from the most to the least
+    significant (raw p) and the top k are declared, k being the largest value for
+    which k * BY-adjusted p of the k-th window <= 1 (expected false positives <= 1).
+    Exactly k windows are returned: windows sharing the k-th BY-adjusted p
+    (BY step-up ties) but ranked below k are NOT declared.
+
+    Returns (mask, by_p, k_max); mask/by_p are aligned with p (NaN -> not declared).
+    """
+    p = np.asarray(p, dtype=float)
+    ok = ~np.isnan(p)
+    mask = np.zeros(len(p), dtype=bool)
+    by_full = np.full(len(p), np.nan)
+    if not ok.any():
+        return mask, by_full, 0
+    pv = p[ok]
+    reject, by_p, _, _ = multipletests(pv, alpha=alpha, method='fdr_by')
+    by_full[ok] = by_p
+    order = np.argsort(pv, kind='stable')   # BY-adjusted p is monotone in raw p
+    k_max = 0
+    for k in range(1, int(reject.sum()) + 1):
+        if by_p[order[k - 1]] * k <= 1:
+            k_max = k
+        else:
+            break
+    sel = np.zeros(len(pv), dtype=bool)
+    sel[order[:k_max]] = True
+    mask[ok] = sel
+    return mask, by_full, k_max
+
+
+def max_contiguous_run(windows, flag=None):
+    """Longest run of adjacent windows (POS == previous end_POS, same chromosome),
+    optionally counting only windows where `flag` (boolean column/array) is True."""
+    s = windows.copy()
+    s['_flag'] = True if flag is None else np.asarray(flag, dtype=bool)
+    s = s.sort_values(['#CHROM', 'POS']).reset_index(drop=True)
+    max_run = cur = 0
+    for i in range(len(s)):
+        if not s.loc[i, '_flag']:
+            cur = 0
+            continue
+        if (cur > 0 and s.loc[i, '#CHROM'] == s.loc[i - 1, '#CHROM']
+                and s.loc[i, 'POS'] == s.loc[i - 1, 'end_POS']):
+            cur += 1
+        else:
+            cur = 1
+        max_run = max(max_run, cur)
+    return max_run
+
 
 def parse_lambda(log_path):
     if not os.path.exists(log_path):
@@ -101,7 +162,8 @@ def result_analysis(
         output_file  = general_output_file.replace('#', ancestry)
         os.makedirs(os.path.dirname(output_file), exist_ok=True)
 
-        pheno_list = os.listdir(phe_folder)
+        pheno_list = [f for f in os.listdir(phe_folder)
+                      if f.replace('.phe', '') not in EXCLUDED_PHENOS]
 
         significant_dict = {}  # pheno -> sig DataFrame (only phenos with hits)
         valid_phenos = []
@@ -146,22 +208,12 @@ def result_analysis(
 
             df['ABS_POS'] = df['POS'] + df['#CHROM'].map(max_pos)
 
-            # BY correction
-            reject, by_p, _, _ = multipletests(df[pheno].values, alpha=0.20, method='fdr_by')
+            # BY correction + FP<=1 rule: top k windows (see by_fp1_select)
+            sel_mask, by_p, k_max = by_fp1_select(df[pheno].values)
             df[f'{pheno}_BY'] = by_p
-
-            # FP=1 criterion on BY-significant items only (p_BY <= 0.20)
-            # Filtering by reject first ensures threshold <= 0.20 by construction
-            by_p_sig = np.sort(by_p[reject])
-            k_max = 0
-            for k in range(1, len(by_p_sig) + 1):
-                if by_p_sig[k - 1] * k <= 1:
-                    k_max = k
-                else:
-                    break
             if k_max > 0:
-                fp1_threshold = by_p_sig[k_max - 1]
-                sig = df[df[f'{pheno}_BY'] <= fp1_threshold].copy()
+                sig = df[sel_mask].copy()
+                fp1_threshold = sig[f'{pheno}_BY'].max()
                 print(f"  [{ancestry}] {pheno}: {len(sig)} significant windows (BY threshold={fp1_threshold:.4f}, FP attesi={len(sig)*fp1_threshold:.2f})")
             else:
                 fp1_threshold = None
@@ -283,44 +335,41 @@ def result_analysis(
     significant_file = os.path.join(general_output_folder, 'significant_positions.tsv')
 
     if not significant_df.empty:
-        # Require a contiguous run of ≥5 windows per hit (Ancestry × Phenotype)
-        # (guaranteed by FDR≤0.2 + FP≤1 on count, this checks they are actually adjacent)
-        def _max_contiguous_run(group):
-            s = group.sort_values(['#CHROM', 'POS']).reset_index(drop=True)
-            max_run = cur = 1
-            for i in range(1, len(s)):
-                if s.loc[i, '#CHROM'] == s.loc[i-1, '#CHROM'] and s.loc[i, 'POS'] == s.loc[i-1, 'end_POS']:
-                    cur += 1
-                    max_run = max(max_run, cur)
-                else:
-                    cur = 1
-            return max_run
-
+        # Hits (Ancestry × Phenotype) need >=5 contiguous BY-declared windows.
+        # Status (Methods): 'Significant' if >=5 contiguous windows are also below the
+        # per-combination Bonferroni threshold (0.05/20,726), otherwise 'Suggestive'.
         valid_hits = []
         for (anc, phe), group in significant_df.groupby(['Ancestry', 'Phenotype']):
-            run = _max_contiguous_run(group)
-            if run < 5:
-                print(f"  [{anc}] {phe}: skipped (max contiguous run = {run} < 5)")
-            else:
-                valid_hits.append({'Ancestry': anc, 'Phenotype': phe})
+            run = max_contiguous_run(group)
+            if run < MIN_CONTIGUOUS:
+                print(f"  [{anc}] {phe}: skipped (max contiguous run = {run} < {MIN_CONTIGUOUS})")
+                continue
+            bonf = group[phe].astype(float).values < BONFERRONI_P
+            run_bonf = max_contiguous_run(group, bonf)
+            valid_hits.append({
+                'Ancestry': anc, 'Phenotype': phe,
+                'n_BY_windows': len(group),
+                'n_Bonferroni_windows': int(bonf.sum()),
+                'max_contiguous_Bonferroni': run_bonf,
+                'status': 'Significant' if run_bonf >= MIN_CONTIGUOUS else 'Suggestive',
+            })
 
         if not valid_hits:
-            print("\nNo hits with ≥5 contiguous windows after filtering.")
+            print(f"\nNo hits with ≥{MIN_CONTIGUOUS} contiguous windows after filtering.")
             return None
 
-        significant_df = significant_df.merge(pd.DataFrame(valid_hits), on=['Ancestry', 'Phenotype'])
+        summary = pd.DataFrame(valid_hits).sort_values(['Ancestry', 'Phenotype'])
+        significant_df = significant_df.merge(summary[['Ancestry', 'Phenotype']], on=['Ancestry', 'Phenotype'])
 
         significant_df.to_csv(significant_file, sep='\t', index=False)
+        summary.to_csv(os.path.join(general_output_folder, 'significant_hits_summary.tsv'),
+                       sep='\t', index=False)
 
         print(f"\n{'='*40}")
         print("Significant hits summary:")
-        summary = (significant_df
-                   .groupby(['Ancestry', 'Phenotype'])
-                   .size()
-                   .reset_index(name='n_windows')
-                   .sort_values(['Ancestry', 'Phenotype']))
         for _, row in summary.iterrows():
-            print(f"  {row['Ancestry']}  {row['Phenotype']}  {row['n_windows']} windows")
+            print(f"  {row['Ancestry']}  {row['Phenotype']}  {row['n_BY_windows']} BY windows, "
+                  f"{row['n_Bonferroni_windows']} Bonferroni -> {row['status']}")
         print(f"{'='*40}\n")
 
         return significant_file
@@ -622,16 +671,7 @@ def create_panel_manhattan(ancestry_list, general_output_folder, plot_output_fol
                 by_cols[pheno] = by_series
 
                 sig_series = pd.Series(False, index=data.index)
-                by_p_sig = np.sort(by_p[reject])
-                k_max = 0
-                for k in range(1, len(by_p_sig) + 1):
-                    if by_p_sig[k - 1] * k <= 1:
-                        k_max = k
-                    else:
-                        break
-                if k_max > 0:
-                    fp1_threshold = by_p_sig[k_max - 1]
-                    sig_series.loc[valid_idx] = by_p <= fp1_threshold
+                sig_series.loc[valid_idx] = by_fp1_select(vals)[0]
                 sig_cols[pheno] = sig_series
 
             # Full p-value matrix: ALL phenotypes (one point per window x phenotype)

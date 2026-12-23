@@ -25,11 +25,17 @@ from statsmodels.stats.multitest import multipletests
 
 GENERAL_OUTPUT_FOLDER = '/private/groups/ioannidislab/smeriglio/out_cleaned_codes/post_processing_files/ukbb'
 PLOT_OUTPUT_FOLDER    = '/private/groups/ioannidislab/smeriglio/out_cleaned_codes/plots/ukbb'
-EXCEL_PATH            = '/private/home/rsmerigl/codes/cleaned_codes/Admixture_mapping/tables_plots/ukbb_v1.xlsx'
+EXCEL_PATH            = '/private/home/rsmerigl/codes/cleaned_codes/Admixture_paper_folder/Admixture_mapping/tables_plots/ukbb_v1.xlsx'
 
 ANCESTRY_LIST = ['AFR', 'AHG', 'EAS', 'EUR', 'NAT', 'OCE', 'SAS', 'WAS']
 META_COLS     = {'#CHROM', 'POS', 'ABS_POS', 'end_POS'}
 ALPHA         = 0.20
+MIN_CONTIG    = 5                                   # >=5 contiguous windows per locus
+MHC_CHROM, MHC_START, MHC_END = 6, 25_726_063, 33_400_644   # extended MHC (xMHC), hg19
+MHC_COLOR     = '#ececec'                           # neutral band, behind the backdrop
+MHC_TEXT_COLOR = '#8c8c8c'
+MHC_POINT_COLOR = '#d9cbb5'                         # every xMHC window: pale, distinct from the backdrop greys
+MHC_MIN_FRAC  = 0.015                               # min visual band width, fraction of x-range
 
 MM_TO_INCH   = 1 / 25.4
 FONT_DEFAULT = 6
@@ -49,15 +55,20 @@ mpl.rcParams.update({
 })
 
 
-def fp1_threshold_for(by_p, reject):
-    by_p_sig = np.sort(by_p[reject])
+def fp1_mask(vals, by_p, reject):
+    """BY-declared windows (same rule as post_processing_functions.by_fp1_select):
+    rank BY-significant windows by raw p and keep the top k, k = largest value with
+    k * BY_(k) <= 1. Exactly k windows (BY step-up ties beyond k are not declared)."""
+    order = np.argsort(vals, kind='stable')
     k_max = 0
-    for k in range(1, len(by_p_sig) + 1):
-        if by_p_sig[k - 1] * k <= 1:
+    for k in range(1, int(reject.sum()) + 1):
+        if by_p[order[k - 1]] * k <= 1:
             k_max = k
         else:
             break
-    return by_p_sig[k_max - 1] if k_max > 0 else None
+    mask = np.zeros(len(vals), dtype=bool)
+    mask[order[:k_max]] = True
+    return mask
 
 
 def load_excel_labels(path):
@@ -86,6 +97,30 @@ def pheno_label(excel_df, pheno):
     return label
 
 
+def drop_isolated_chroms(data, sig_series):
+    """Keep significant windows only on chromosomes where they form at least one
+    run of >= MIN_CONTIG contiguous windows (the genome-wide significance rule),
+    so isolated windows on other chromosomes are not coloured."""
+    sig_idx = data.index[sig_series.values]
+    keep = pd.Series(False, index=data.index)
+    for chrom, idx in pd.Series(sig_idx, index=sig_idx).groupby(data.loc[sig_idx, '#CHROM']):
+        idx = np.sort(idx.values)
+        breaks = np.where(np.diff(idx) != 1)[0] + 1
+        if max(len(r) for r in np.split(idx, breaks)) >= MIN_CONTIG:
+            keep.loc[idx] = True
+    return keep
+
+
+def window_in_mhc(data):
+    """True for local ancestry windows overlapping the extended MHC."""
+    return ((data['#CHROM'] == MHC_CHROM) & (data['POS'] < MHC_END)
+            & (data['end_POS'] > MHC_START))
+
+
+def has_non_mhc_hit(data, sig_series):
+    return bool((sig_series & ~window_in_mhc(data)).any())
+
+
 def compute_ancestry(ancestry):
     """Return (data, by_cols, sig_cols, hit_phenos) or None if no data."""
     data_file = os.path.join(GENERAL_OUTPUT_FOLDER, f'P_info_{ancestry}.tsv')
@@ -108,9 +143,10 @@ def compute_ancestry(ancestry):
         by_cols[pheno] = by_series
 
         sig_series = pd.Series(False, index=data.index)
-        fp1 = fp1_threshold_for(by_p, reject)
-        if fp1 is not None:
-            sig_series.loc[valid_idx] = by_p <= fp1
+        mask = fp1_mask(vals, by_p, reject)
+        if mask.any():
+            sig_series.loc[valid_idx] = mask
+            sig_series = drop_isolated_chroms(data, sig_series)
             if sig_series.any():
                 hit_phenos.append(pheno)
         sig_cols[pheno] = sig_series
@@ -124,7 +160,8 @@ SUBPLOT_W_MM = 183 / 3
 SUBPLOT_H_MM = 78 / 2
 
 
-def make_panel(results, color_map, excel_df, suffix, ancestry_subset, out_name, n_cols=2):
+def make_panel(results, color_map, excel_df, suffix, ancestry_subset, out_name, n_cols=2,
+               shade_mhc=False):
     # Keep the given subset order; only ancestries that actually have hits.
     anc_with_hits = [a for a in ancestry_subset if results.get(a) and results[a][3]]
     if not anc_with_hits:
@@ -151,23 +188,45 @@ def make_panel(results, color_map, excel_df, suffix, ancestry_subset, out_name, 
         # plotted values
         p_lookup = by_cols if suffix == 'BY' else {p: data[p] for p in by_cols}
 
+        # ── extended MHC: every window overlapping the xMHC (as in Table S4) is
+        #    drawn in MHC_POINT_COLOR, significant or not, and never coloured by
+        #    phenotype. On panels with shade_mhc a neutral band, at least
+        #    MHC_MIN_FRAC of the x-range wide (the xMHC is ~0.3% of the genome),
+        #    is drawn behind it with a label; not on the novelty panel, where the
+        #    widened band would cover the NAT chr6:23-25 Mb hit outside the MHC.
+        mhc_rows = window_in_mhc(data)
+        if shade_mhc:
+            c6 = data[data['#CHROM'] == MHC_CHROM]
+            offset = (c6['ABS_POS'] - c6['POS']).iloc[0]
+            mhc_lo, mhc_hi = MHC_START + offset, MHC_END + offset
+            half = max(mhc_hi - mhc_lo,
+                       MHC_MIN_FRAC * (data['ABS_POS'].max() - data['ABS_POS'].min())) / 2
+            mid = (mhc_lo + mhc_hi) / 2
+            ax.axvspan(mid - half, mid + half, color=MHC_COLOR,
+                       linewidth=0, zorder=0)
+            ax.text(mid - half, 0.98, 'Extended MHC ', transform=ax.get_xaxis_transform(),
+                    ha='right', va='top', fontsize=FONT_TICKS,
+                    color=MHC_TEXT_COLOR, fontweight='bold')
+
         # ── snputils-style backdrop: ALL p-values, alternating grey per chromosome ──
         for chrom, grp in sorted(data.groupby('#CHROM')):
-            xs, ys = [], []
+            xs, ys, mhc = [], [], []
             for pheno in p_lookup:
                 v = p_lookup[pheno].loc[grp.index].values
                 xs.append(grp['ABS_POS'].values)
                 ys.append(v)
-            xs = np.concatenate(xs); ys = np.concatenate(ys)
+                mhc.append(mhc_rows.loc[grp.index].values)
+            xs = np.concatenate(xs); ys = np.concatenate(ys); mhc = np.concatenate(mhc)
             ok = ~np.isnan(ys) & (ys > 0)
-            if ok.any():
-                ax.scatter(xs[ok], -np.log10(ys[ok]),
-                           color=CHR_COLORS[int(chrom) % 2], s=0.8,
-                           linewidths=0, rasterized=True, zorder=1)
+            for mask, color in ((ok & ~mhc, CHR_COLORS[int(chrom) % 2]), (ok & mhc, MHC_POINT_COLOR)):
+                if mask.any():
+                    ax.scatter(xs[mask], -np.log10(ys[mask]),
+                               color=color, s=0.8,
+                               linewidths=0, rasterized=True, zorder=1)
 
-        # ── coloured significant windows, by phenotype ──
+        # ── coloured significant windows outside the xMHC, by phenotype ──
         for pheno in hit_phenos:
-            sig_mask = sig_cols[pheno]
+            sig_mask = sig_cols[pheno] & ~mhc_rows
             idx = data.index[sig_mask.values]
             if len(idx) == 0:
                 continue
@@ -208,12 +267,17 @@ def make_panel(results, color_map, excel_df, suffix, ancestry_subset, out_name, 
     for j in range(len(anc_with_hits), N_ROWS * N_COLS):
         axes[j // N_COLS, j % N_COLS].set_visible(False)
 
-    # ── legend: only phenotypes present in this subset (global colours) ──
-    legend_phenos = sorted({p for a in anc_with_hits for p in results[a][3]})
+    # ── legend: only phenotypes with significant windows outside the xMHC in
+    #    this subset (global colours) ──
+    legend_phenos = sorted({p for a in anc_with_hits for p in results[a][3]
+                            if has_non_mhc_hit(results[a][0], results[a][2][p])})
     handles = [Line2D([0], [0], marker='o', linestyle='', markersize=3,
                       markerfacecolor=color_map[p], markeredgewidth=0,
                       label=pheno_label(excel_df, p))
                for p in legend_phenos]
+    handles.append(Line2D([0], [0], marker='o', linestyle='', markersize=3,
+                          markerfacecolor=MHC_POINT_COLOR, markeredgewidth=0,
+                          label='Extended MHC (not interpreted)'))
     fig.legend(handles=handles, loc='upper center', ncol=min(3, len(handles)),
                frameon=False, fontsize=FONT_TICKS, bbox_to_anchor=(0.5, 0.0),
                columnspacing=1.0, handletextpad=0.4, labelspacing=0.3)
@@ -254,7 +318,8 @@ def main():
     EXISTING = ['AFR', 'SAS', 'WAS']
     for suffix in ('BY', 'raw'):
         make_panel(results, color_map, excel_df, suffix, NOVELTY,  out_name='novelty',  n_cols=2)
-        make_panel(results, color_map, excel_df, suffix, EXISTING, out_name='existing', n_cols=2)
+        make_panel(results, color_map, excel_df, suffix, EXISTING, out_name='existing', n_cols=2,
+                   shade_mhc=True)
 
 
 if __name__ == '__main__':

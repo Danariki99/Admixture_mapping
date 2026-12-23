@@ -62,17 +62,18 @@ for phe_file in phe_files:
     phe_cases = phe[phe[phe_name] == 2]
     phe_controls = phe[phe[phe_name] == 1]
 
+    # UKBB sex coding (field 31): 0 = female, 1 = male
     # Calculate statistics for cases
     mean_age_cases = phe_cases['age'].mean()
     sd_age_cases = phe_cases['age'].std()
-    woman_percentage_cases = (phe_cases[phe_cases['sex'] == 1].shape[0] / phe_cases.shape[0]) * 100 if phe_cases.shape[0] > 0 else 0
-    man_percentage_cases = (phe_cases[phe_cases['sex'] == 0].shape[0] / phe_cases.shape[0]) * 100 if phe_cases.shape[0] > 0 else 0
+    woman_percentage_cases = (phe_cases[phe_cases['sex'] == 0].shape[0] / phe_cases.shape[0]) * 100 if phe_cases.shape[0] > 0 else 0
+    man_percentage_cases = (phe_cases[phe_cases['sex'] == 1].shape[0] / phe_cases.shape[0]) * 100 if phe_cases.shape[0] > 0 else 0
 
     # Calculate statistics for controls
     mean_age_controls = phe_controls['age'].mean()
     sd_age_controls = phe_controls['age'].std()
-    woman_percentage_controls = (phe_controls[phe_controls['sex'] == 1].shape[0] / phe_controls.shape[0]) * 100 if phe_controls.shape[0] > 0 else 0
-    man_percentage_controls = (phe_controls[phe_controls['sex'] == 0].shape[0] / phe_controls.shape[0]) * 100 if phe_controls.shape[0] > 0 else 0
+    woman_percentage_controls = (phe_controls[phe_controls['sex'] == 0].shape[0] / phe_controls.shape[0]) * 100 if phe_controls.shape[0] > 0 else 0
+    man_percentage_controls = (phe_controls[phe_controls['sex'] == 1].shape[0] / phe_controls.shape[0]) * 100 if phe_controls.shape[0] > 0 else 0
 
     df_first_batch = pd.read_excel("ukbb_v1.xlsx", sheet_name="first_batch")
     print(phe_name)

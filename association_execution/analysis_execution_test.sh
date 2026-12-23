@@ -42,7 +42,7 @@ for vcf_file in "$vcf_dir"/*.vcf; do
         ../plink2 \
             --vcf "$vcf_file" \
             --pheno "$pheno_file" \
-            --glm firth-fallback hide-covar \
+            --glm firth-fallback hide-covar omit-ref \
             --ci 0.95 \
             --adjust \
             --covar "$covar_file" \

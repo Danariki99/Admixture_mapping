@@ -51,7 +51,9 @@ do
         mkdir -p $output_dir
         output_file="$output_dir/output"
 
-        command_to_run="/private/home/rsmerigl/plink2 --vcf $vcf_file --pheno $current_pheno_file --glm firth-fallback hide-covar --ci 0.95 --adjust --covar $covar_file --covar-variance-standardize --keep $keep_file --out $output_file --covar-col-nums 2-7,9-12"
+        # omit-ref: A1 = ALT = haplotype copy of the tested ancestry for every ancestry
+        # (without it plink2 tests the minor allele, which for EUR is the non-EUR copy)
+        command_to_run="/private/home/rsmerigl/plink2 --vcf $vcf_file --pheno $current_pheno_file --glm firth-fallback hide-covar omit-ref --ci 0.95 --adjust --covar $covar_file --covar-variance-standardize --keep $keep_file --out $output_file --covar-col-nums 2-7,9-12"
 
         sbatch_file="$sbatch_dir/${anc}_${pheno_base}_$job_counter.sh"
         echo "#!/bin/bash" > $sbatch_file
